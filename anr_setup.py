@@ -27,7 +27,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 APP_ID = "io.github.gabiilie95.anrsetup"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 REPO = "apex-compute/ANR"
 CACHE = Path(GLib.get_user_cache_dir()) / "anr-setup"
 CONFIG = Path(GLib.get_user_config_dir()) / "anr-setup"
@@ -321,6 +321,41 @@ def current_launch_options(appid):
     return ""
 
 
+# ------------------------------------------------------------- multiplayer detection ---
+# Steam store category ids that mean a game can be played with/against others.
+MULTIPLAYER_CATEGORIES = {1: "Multi-player", 9: "Co-op", 20: "MMO", 27: "Cross-Platform Multiplayer",
+                          36: "Online PvP", 38: "Online Co-op", 47: "LAN PvP", 48: "LAN Co-op", 49: "PvP"}
+APPINFO_TTL = 30 * 24 * 3600
+
+
+def multiplayer_modes(appid, fetch=True):
+    """Multiplayer category names for a Steam app ([] for single-player only), or None if unknown."""
+    f = CACHE / "appinfo.json"
+    try:
+        cache = json.loads(f.read_text())
+    except (OSError, ValueError):
+        cache = {}
+    hit = cache.get(str(appid))
+    if hit and time.time() - hit["t"] < APPINFO_TTL:
+        cats = hit["cats"]
+    elif not fetch:
+        return None
+    else:
+        url = f"https://store.steampowered.com/api/appdetails?appids={appid}&filters=categories"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=15) as r:
+                d = json.load(r).get(str(appid), {})
+        except (OSError, ValueError):
+            return None
+        if not d.get("success"):
+            return None
+        cats = [c["id"] for c in d.get("data", {}).get("categories", [])]
+        cache[str(appid)] = {"cats": cats, "t": time.time()}
+        CACHE.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(cache))
+    return [MULTIPLAYER_CATEGORIES[c] for c in cats if c in MULTIPLAYER_CATEGORIES]
+
+
 # ---------------------------------------------------------------------- ANR packages ---
 def latest_release():
     req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases?per_page=10", headers=UA)
@@ -405,6 +440,7 @@ class Window(Adw.ApplicationWindow):
         self.latest = None
         self.busy = False
         self.extra = self.load_extra()
+        self.mp = {}  # appid -> multiplayer modes list, or None if unknown
 
         view = Adw.ToolbarView()
         header = Adw.HeaderBar(title_widget=Adw.WindowTitle(title="ANR Setup", subtitle="Unofficial"))
@@ -540,8 +576,37 @@ class Window(Adw.ApplicationWindow):
         if not games:
             self.games_group.add(Adw.ActionRow(title="No Steam games found", subtitle="Add a folder with the + button"))
         for g in games:
+            if g["appid"] and g["appid"] not in self.mp:
+                self.mp[g["appid"]] = multiplayer_modes(g["appid"], fetch=False)
             self.games_group.add(self.game_row(g))
         self.games_group.set_sensitive(not self.busy)
+        missing = [g["appid"] for g in games if g["appid"] and self.mp.get(g["appid"]) is None
+                   and g["appid"] not in getattr(self, "mp_tried", set())]
+        if missing:
+            self.mp_tried = getattr(self, "mp_tried", set()) | set(missing)
+            threading.Thread(target=self.fetch_multiplayer, args=(missing,), daemon=True).start()
+
+    def fetch_multiplayer(self, appids):
+        found = {a: multiplayer_modes(a) for a in appids}
+
+        def apply():
+            self.mp.update(found)
+            if any(v is not None for v in found.values()) and not self.busy:
+                self.refresh()
+        GLib.idle_add(apply)
+
+    def risks(self, g, ac=None):
+        """Reasons installing ANR in this game could get the player banned."""
+        out = []
+        if ac if ac is not None else has_anticheat(g["dir"]):
+            out.append("It ships anti-cheat software.")
+        mp = self.mp.get(g["appid"]) if g["appid"] else None
+        if mp:
+            out.append(f"It has multiplayer ({', '.join(mp)}).")
+        elif mp is None:
+            out.append("ANR Setup couldn't check whether it has multiplayer"
+                       + (" (not a Steam game)." if not g["appid"] else " (Steam store unreachable)."))
+        return out
 
     def game_row(self, g):
         exe_dir = g["dir"] if g["appid"] is None else find_exe_dir(g["dir"])
@@ -557,8 +622,13 @@ class Window(Adw.ApplicationWindow):
                   "own-optiscaler": "Has its own OptiScaler: will add ANR as an add-on",
                   "none": "Not installed"}[state]
         sub = status + ("" if rel == Path(".") else f"  ·  {rel}")
+        mp = self.mp.get(g["appid"]) if g["appid"] else None
+        if mp:
+            sub += f"\n⚠ Multiplayer game ({', '.join(mp)}): risk of a ban if you play online with ANR"
         if ac:
             sub += "\n⚠ Anti-cheat detected: injected DLLs may get you banned online"
+        if (mp or ac) and state in ("full", "addon"):
+            sub += "\n→ Remove ANR before playing online"
         row.set_subtitle(GLib.markup_escape_text(sub))
         row.set_subtitle_lines(3)
 
@@ -569,7 +639,7 @@ class Window(Adw.ApplicationWindow):
                 copy.connect("clicked", lambda *_: self.copy_line(proxy))
                 row.add_suffix(copy)
             upd = Gtk.Button(label="Update", valign=Gtk.Align.CENTER, sensitive=self.pkg is not None)
-            upd.connect("clicked", lambda *_: self.install(g, exe_dir, ac=False))
+            upd.connect("clicked", lambda *_: self.install(g, exe_dir, confirmed=True))
             rm = Gtk.Button(label="Remove", valign=Gtk.Align.CENTER, css_classes=["destructive-action"])
             rm.connect("clicked", lambda *_: self.uninstall(g, exe_dir, state, proxy))
             row.add_suffix(upd)
@@ -578,7 +648,7 @@ class Window(Adw.ApplicationWindow):
             btn = Gtk.Button(label="Install", valign=Gtk.Align.CENTER, css_classes=["suggested-action"],
                              sensitive=self.pkg is not None,
                              tooltip_text=None if self.pkg else "Download the ANR package first")
-            btn.connect("clicked", lambda *_: self.install(g, exe_dir, ac))
+            btn.connect("clicked", lambda *_: self.install(g, exe_dir))
             row.add_suffix(btn)
         if g["appid"] is None:
             forget = Gtk.Button(icon_name="list-remove-symbolic", valign=Gtk.Align.CENTER, css_classes=["flat"],
@@ -654,13 +724,47 @@ class Window(Adw.ApplicationWindow):
         d.connect("response", resp)
         d.present(self)
 
-    def install(self, g, exe_dir, ac):
-        if ac:
-            self.confirm("Anti-cheat detected",
-                         f"{g['name']} ships anti-cheat. Injecting DLLs can get your account banned in online modes. "
-                         "Only continue for offline or single-player play.",
-                         "Install anyway", lambda: self.install(g, exe_dir, False), destructive=True)
-            return
+    def double_confirm(self, g, risks, then):
+        """Two dialogs: a warning, then an explicit 'I understand' tick box before Install is enabled."""
+        name = g["name"]
+        first = Adw.AlertDialog(
+            heading="Ban risk: multiplayer / online game",
+            body=f"Before installing ANR in {name}:\n\n• " + "\n• ".join(risks) + "\n\n"
+                 "ANR works by loading extra DLLs into the game. Anti-cheat systems and online services can treat "
+                 "that as cheating and permanently ban your account, even if you only use it for frame generation.\n\n"
+                 "Only use ANR in single-player or offline modes, and remove it before playing online.")
+        first.add_response("cancel", "Cancel")
+        first.add_response("continue", "I understand, continue…")
+        first.set_response_appearance("continue", Adw.ResponseAppearance.DESTRUCTIVE)
+        first.set_default_response("cancel")
+        first.set_close_response("cancel")
+
+        def second(*_):
+            d = Adw.AlertDialog(
+                heading=f"Install ANR in {name}?",
+                body="Second confirmation. ANR Setup and Apex Compute can't undo a ban.")
+            tick = Gtk.CheckButton(label="I accept the ban risk and will only play offline or single-player "
+                                         "while ANR is installed")
+            d.set_extra_child(tick)
+            d.add_response("cancel", "Cancel")
+            d.add_response("install", "Install ANR")
+            d.set_response_appearance("install", Adw.ResponseAppearance.DESTRUCTIVE)
+            d.set_response_enabled("install", False)
+            d.set_default_response("cancel")
+            d.set_close_response("cancel")
+            tick.connect("toggled", lambda b: d.set_response_enabled("install", b.get_active()))
+            d.connect("response", lambda _d, r: then() if r == "install" else None)
+            d.present(self)
+        first.connect("response", lambda _d, r: GLib.idle_add(second) if r == "continue" else None)
+        first.present(self)
+
+    def install(self, g, exe_dir, confirmed=False):
+        if not confirmed:
+            risks = self.risks(g)
+            if risks:
+                self.log(f"{g['name']}: " + " ".join(risks))
+                self.double_confirm(g, risks, lambda: self.install(g, exe_dir, confirmed=True))
+                return
         state, _ = game_state(exe_dir)
         kind = "addon" if state in ("addon", "own-optiscaler") else "full"
         script = self.pkg / kind / "install.sh"

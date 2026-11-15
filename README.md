@@ -15,7 +15,7 @@ A small Linux GUI that installs [Apex Neural Rendering (ANR)](https://apexcomput
 - **Downloads the latest ANR FG release** and checks it against the release's `SHA256SUMS.txt`. It tells you when a newer beta is out.
 - **Installs, updates or removes ANR with one button.** It runs the official `install.sh` and `uninstall.sh`, which back up and restore the game's original files. Games that already have their own OptiScaler get the add-on package instead.
 - **Sets the Steam launch option** (`WINEDLLOVERRIDES="dxgi=n,b" %command%`, or `winmm` for Vulkan games). It keeps your existing launch options and puts them back exactly when you remove ANR. Steam has to be closed for this, and the app offers to close it. `localconfig.vdf` is backed up before every change. You can turn this off and copy the line yourself instead.
-- **Warns you about anti-cheat.** Injecting DLLs into games with EasyAntiCheat, BattlEye and similar can get you banned online.
+- **Warns about multiplayer games and anti-cheat, and confirms twice.** The app looks up each game's Steam store categories (Multi-player, Online Co-op, PvP, MMO and so on), caches them for 30 days, and checks the game folder for anti-cheat (EasyAntiCheat, BattlEye and others). Any game with multiplayer or anti-cheat, or whose multiplayer status can't be checked, is flagged in the list. Installing into one takes two confirmations: a warning about the ban risk, then a second dialog whose Install button stays disabled until you tick "I accept the ban risk". Only use ANR offline or in single-player, and remove it before playing online.
 - **Supports non-Steam games** (Heroic, Lutris and others) through the folder button. You add the launch option in that launcher yourself.
 
 ## Install
@@ -54,7 +54,7 @@ ANR only helps games that **already have a frame generation option** (DLSS-FG, F
 | What | Where |
 |---|---|
 | App | `~/.local/bin/anr-setup` |
-| Downloaded ANR package | `~/.cache/anr-setup/` |
+| Downloaded ANR package, Steam category cache | `~/.cache/anr-setup/` |
 | Remembered launch options and added folders | `~/.config/anr-setup/` |
 | Steam config backups | `<Steam>/userdata/<id>/config/localconfig.vdf.anr-backup-*` |
 

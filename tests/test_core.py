@@ -1,4 +1,6 @@
 """Tests for the non-GUI logic: VDF round-trip, launch-option merging, game detection."""
+import io
+import json
 import shutil
 import sys
 import tempfile
@@ -130,6 +132,37 @@ class Games(unittest.TestCase):
         self.assertEqual(a.game_state(self.g)[0], "addon")
         (self.g / "OptiScaler/nr_fg_install.json").write_text('{"originals": {}, "proxy": "winmm.dll"}')
         self.assertEqual(a.game_state(self.g), ("full", "winmm.dll"))
+
+
+class Multiplayer(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self._cache, self._open = a.CACHE, a.urllib.request.urlopen
+        a.CACHE = self.tmp
+        self.calls = 0
+
+        def fake_open(req, timeout=None):
+            self.calls += 1
+            appid = req.full_url.split("appids=")[1].split("&")[0]
+            cats = {"1": [2, 1, 38], "2": [2, 22]}.get(appid)
+            body = {appid: {"success": True, "data": {"categories": [{"id": c} for c in cats]}}} if cats \
+                else {appid: {"success": False}}
+            return io.BytesIO(json.dumps(body).encode())
+        a.urllib.request.urlopen = fake_open
+
+    def tearDown(self):
+        a.CACHE, a.urllib.request.urlopen = self._cache, self._open
+        shutil.rmtree(self.tmp)
+
+    def test_modes_and_cache(self):
+        self.assertIsNone(a.multiplayer_modes("1", fetch=False))
+        self.assertEqual(a.multiplayer_modes("1"), ["Multi-player", "Online Co-op"])
+        self.assertEqual(a.multiplayer_modes("2"), [])
+        self.assertIsNone(a.multiplayer_modes("3"))  # store doesn't know it -> unknown
+        calls = self.calls
+        self.assertEqual(a.multiplayer_modes("1", fetch=False), ["Multi-player", "Online Co-op"])
+        self.assertEqual(a.multiplayer_modes("1"), ["Multi-player", "Online Co-op"])
+        self.assertEqual(self.calls, calls)  # served from cache
 
 
 if __name__ == "__main__":
