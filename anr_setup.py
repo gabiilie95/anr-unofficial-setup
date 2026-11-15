@@ -351,7 +351,8 @@ def download_release(tag, assets, log):
         log(f"Downloading {name}…")
         z = tmp / name
         h = hashlib.sha256()
-        with urllib.request.urlopen(urllib.request.Request(assets[name], headers=UA), timeout=60) as r, open(z, "wb") as out:
+        req = urllib.request.Request(assets[name], headers=UA)
+        with urllib.request.urlopen(req, timeout=60) as r, open(z, "wb") as out:
             while chunk := r.read(1 << 16):
                 h.update(chunk)
                 out.write(chunk)

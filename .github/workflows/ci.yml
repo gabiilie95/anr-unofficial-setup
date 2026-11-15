@@ -21,7 +21,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 shellcheck
 
       - name: Lint Python (ruff)
-        run: pipx run ruff check --line-length 120 --target-version py310 anr_setup.py tests
+        run: pipx run ruff==0.17.5 check anr_setup.py tests
 
       - name: Lint shell scripts (shellcheck)
         run: shellcheck -S warning install.sh uninstall.sh
