@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GTK 4 / libadwaita for Python
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 shellcheck
+
+      - name: Lint Python (ruff)
+        run: pipx run ruff check --line-length 120 --target-version py310 anr_setup.py tests
+
+      - name: Lint shell scripts (shellcheck)
+        run: shellcheck -S warning install.sh uninstall.sh
+
+      - name: Unit tests
+        run: /usr/bin/python3 -m unittest discover -s tests -v
+
+      - name: Smoke-test the user installer
+        run: |
+          sh install.sh
+          test -x "$HOME/.local/bin/anr-setup"
+          test -f "$HOME/.local/share/applications/io.github.gabiilie95.anrsetup.desktop"
+          sh uninstall.sh
+          test ! -e "$HOME/.local/bin/anr-setup"
