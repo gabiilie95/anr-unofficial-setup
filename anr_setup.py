@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -28,8 +29,10 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 APP_ID = "io.github.gabiilie95.anrsetup"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 REPO = "apex-compute/ANR"
+SELF_REPO = "gabiilie95/anr-unofficial-setup"
+SCRIPT = Path(__file__).resolve()
 CACHE = Path(GLib.get_user_cache_dir()) / "anr-setup"
 CONFIG = Path(GLib.get_user_config_dir()) / "anr-setup"
 STEAM_ROOTS = [Path.home() / ".local/share/Steam", Path.home() / ".steam/steam",
@@ -443,8 +446,7 @@ def download_release(tag, assets, log):
     tmp = CACHE / f".{tag}.part"
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True)
-    with urllib.request.urlopen(urllib.request.Request(assets["SHA256SUMS.txt"], headers=UA), timeout=20) as r:
-        sums = dict(reversed(line.split()) for line in r.read().decode().splitlines() if line.strip())
+    sums = sha256sums(assets["SHA256SUMS.txt"])
     for kind in ("full", "addon"):
         name = next(n for n in assets if n.endswith(f"-{kind}.zip"))
         log(f"Downloading {name}…")
@@ -470,6 +472,49 @@ def download_release(tag, assets, log):
         if old.is_dir() and old.name != tag and not old.name.startswith("."):
             shutil.rmtree(old, ignore_errors=True)
     return dest
+
+
+def sha256sums(url):
+    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=20) as r:
+        return dict(reversed(line.split()) for line in r.read().decode().splitlines() if line.strip())
+
+
+# ------------------------------------------------------------------ ANR Setup updates ---
+def version_key(v):
+    return tuple(int(n) for n in re.findall(r"\d+", v))
+
+
+def app_update():
+    """The newest ANR Setup release newer than this one, as {"version", "url", "assets"}, or None."""
+    req = urllib.request.Request(f"https://api.github.com/repos/{SELF_REPO}/releases?per_page=10", headers=UA)
+    with urllib.request.urlopen(req, timeout=20) as r:
+        releases = json.load(r)
+    best = None
+    for rel in releases:
+        assets = {a["name"]: a["browser_download_url"] for a in rel["assets"]}
+        v = rel["tag_name"].removeprefix("v")
+        if (not rel.get("draft") and {"anr_setup.py", "SHA256SUMS.txt"} <= assets.keys()
+                and version_key(v) > version_key(best["version"] if best else VERSION)):
+            best = {"version": v, "url": rel["html_url"], "assets": assets}
+    return best
+
+
+def can_update_self():
+    """Whether ANR Setup may replace its own file: not when it runs from a git checkout or a read-only folder."""
+    return not (SCRIPT.parent / ".git").exists() and os.access(SCRIPT.parent, os.W_OK)
+
+
+def install_app_update(assets):
+    """Replace this script with the release's anr_setup.py, checked against the release's SHA256SUMS.txt."""
+    sums = sha256sums(assets["SHA256SUMS.txt"])
+    with urllib.request.urlopen(urllib.request.Request(assets["anr_setup.py"], headers=UA), timeout=60) as r:
+        data = r.read()
+    if hashlib.sha256(data).hexdigest() != sums.get("anr_setup.py"):
+        raise RuntimeError("anr_setup.py: SHA256 does not match the release's SHA256SUMS.txt; nothing changed")
+    tmp = SCRIPT.with_name(f".{SCRIPT.name}.update")
+    tmp.write_bytes(data)
+    tmp.chmod(SCRIPT.stat().st_mode)
+    os.replace(tmp, SCRIPT)
 
 
 # ---------------------------------------------------------------------- game status ---
@@ -520,6 +565,10 @@ class Window(Adw.ApplicationWindow):
         header.pack_start(refresh)
         header.pack_start(add)
         view.add_top_bar(header)
+        self.update = None  # the newer ANR Setup release, once found
+        self.banner = Adw.Banner()
+        self.banner.connect("button-clicked", self.on_app_update)
+        view.add_top_bar(self.banner)
 
         self.toasts = Adw.ToastOverlay()
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -583,6 +632,7 @@ class Window(Adw.ApplicationWindow):
     def set_busy(self, busy):
         self.busy = busy
         self.pkg_btn.set_sensitive(not busy)
+        self.banner.set_sensitive(not busy)
         if self.games_group:
             self.games_group.set_sensitive(not busy)
 
@@ -600,6 +650,42 @@ class Window(Adw.ApplicationWindow):
         except Exception as e:  # noqa: BLE001
             self.log(f"Couldn't check GitHub for the latest ANR release: {e}")
         GLib.idle_add(self.update_pkg_row)
+        try:
+            update = app_update()
+        except Exception as e:  # noqa: BLE001
+            self.log(f"Couldn't check GitHub for ANR Setup updates: {e}")
+        else:
+            if update:
+                GLib.idle_add(self.offer_app_update, update)
+
+    def offer_app_update(self, update):
+        self.update = update
+        self.banner.set_title(f"ANR Setup {update['version']} is available (you have {VERSION})")
+        self.banner.set_button_label("Update" if can_update_self() else "View release")
+        self.banner.set_revealed(True)
+
+    def on_app_update(self, *_):
+        if self.update.get("installed"):
+            os.execv(sys.executable, [sys.executable, str(SCRIPT)])
+        if not can_update_self():
+            try:
+                Gio.AppInfo.launch_default_for_uri(self.update["url"], None)
+            except GLib.Error:
+                self.copy_text(self.update["url"], "Release link copied")
+            return
+        version = self.update["version"]
+
+        def work():
+            self.log(f"Updating ANR Setup to {version}…")
+            install_app_update(self.update["assets"])
+            self.update["installed"] = True
+            self.log(f"ANR Setup {version} installed. Restart it to use the new version.")
+
+        def done():
+            if self.update.get("installed"):
+                self.banner.set_title(f"ANR Setup {version} is installed")
+                self.banner.set_button_label("Restart")
+        self.bg(work, done=done)
 
     def update_pkg_row(self):
         have = self.pkg.name.removeprefix("FG-") if self.pkg else None

@@ -1,4 +1,5 @@
-"""Tests for the non-GUI logic: VDF round-trip, launch-option merging, game detection."""
+"""Tests for the non-GUI logic: VDF round-trip, launch-option merging, game detection, updates."""
+import hashlib
 import io
 import json
 import shutil
@@ -250,6 +251,60 @@ class Multiplayer(unittest.TestCase):
         self.assertEqual(a.multiplayer_modes(["1", "2"], fetch=False), {"1": ["Multi-player", "Online Co-op"], "2": []})
         self.assertEqual(a.multiplayer_modes(["1"]), {"1": ["Multi-player", "Online Co-op"]})
         self.assertEqual(self.calls, calls)  # served from cache
+
+
+class AppUpdate(unittest.TestCase):
+    NEW = b"VERSION = '9.0.0'\n"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.script = self.tmp / "anr-setup"
+        self.script.write_text("old")
+        self.script.chmod(0o755)
+        self._script, self._open = a.SCRIPT, a.urllib.request.urlopen
+        a.SCRIPT = self.script
+        self.sums = f"{hashlib.sha256(self.NEW).hexdigest()}  anr_setup.py\n"
+
+        def release(tag, names=("anr_setup.py", "SHA256SUMS.txt"), draft=False):
+            return {"tag_name": tag, "draft": draft, "html_url": f"https://example.invalid/{tag}",
+                    "assets": [{"name": n, "browser_download_url": f"https://example.invalid/{tag}/{n}"}
+                               for n in names]}
+        self.releases = [release("v9.1.0", draft=True), release("v9.0.0"), release("v8.0.0"),
+                         release("v9.0.5", names=("anr_setup.py",)), release("v0.0.1")]
+
+        def fake_open(req, timeout=None):
+            url = req.full_url
+            body = (json.dumps(self.releases).encode() if url.endswith("per_page=10")
+                    else self.sums.encode() if url.endswith("SHA256SUMS.txt") else self.NEW)
+            return io.BytesIO(body)
+        a.urllib.request.urlopen = fake_open
+
+    def tearDown(self):
+        a.SCRIPT, a.urllib.request.urlopen = self._script, self._open
+        shutil.rmtree(self.tmp)
+
+    def test_newest_complete_release(self):
+        self.assertEqual(a.app_update()["version"], "9.0.0")
+        self.releases = self.releases[-1:]
+        self.assertIsNone(a.app_update())
+        self.assertGreater(a.version_key("0.10.0"), a.version_key("0.9.1"))
+
+    def test_install_replaces_the_script(self):
+        a.install_app_update(a.app_update()["assets"])
+        self.assertEqual(self.script.read_bytes(), self.NEW)
+        self.assertEqual(self.script.stat().st_mode & 0o777, 0o755)
+
+    def test_checksum_mismatch_changes_nothing(self):
+        self.sums = "0" * 64 + "  anr_setup.py\n"
+        with self.assertRaises(RuntimeError):
+            a.install_app_update(a.app_update()["assets"])
+        self.assertEqual(self.script.read_text(), "old")
+        self.assertEqual(list(self.tmp.iterdir()), [self.script])
+
+    def test_no_self_update_in_a_git_checkout(self):
+        self.assertTrue(a.can_update_self())
+        (self.tmp / ".git").mkdir()
+        self.assertFalse(a.can_update_self())
 
 
 if __name__ == "__main__":
