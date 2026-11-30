@@ -14,9 +14,10 @@ A small Linux GUI that installs [Apex Neural Rendering (ANR)](https://apexcomput
 - **Finds your Steam games** in every Steam library and works out each game's `.exe` folder (for example `bin64` or `Binaries/Win64`). Native Linux games are greyed out because ANR needs Proton.
 - **Downloads the latest ANR FG release** and checks it against the release's `SHA256SUMS.txt`. It tells you when a newer beta is out.
 - **Installs, updates or removes ANR with one button.** It runs the official `install.sh` and `uninstall.sh`, which back up and restore the game's original files. Games that already have their own OptiScaler get the add-on package instead.
-- **Sets the Steam launch option** (`WINEDLLOVERRIDES="dxgi=n,b" %command%`, or `winmm` for Vulkan games). It keeps your existing launch options and puts them back exactly when you remove ANR. Steam has to be closed for this, and the app offers to close it. `localconfig.vdf` is backed up before every change. You can turn this off and copy the line yourself instead.
+- **Sets the Steam launch option** (`WINEDLLOVERRIDES="dxgi=n,b" %command%`, or `winmm` for Vulkan games). It adds the override to the launch options you already have, for each Steam account on the PC, and puts each account's options back exactly when you remove ANR. If you edit them in between, only the override is taken out, and an override you had before ANR is left in place. Steam has to be closed for this, and the app offers to close it. `localconfig.vdf` is backed up before every change. You can turn this off and paste the line yourself instead: the copied line includes your existing options.
 - **Warns about multiplayer games and anti-cheat, and confirms twice.** The app looks up each game's Steam store categories (Multi-player, Online Co-op, PvP, MMO and so on), caches them for 30 days, and checks the game folder for anti-cheat (EasyAntiCheat, BattlEye and others). Any game with multiplayer or anti-cheat, or whose multiplayer status can't be checked, is flagged in the list. Installing into one takes two confirmations: a warning about the ban risk, then a second dialog whose Install button stays disabled until you tick "I accept the ban risk". Only use ANR offline or in single-player, and remove it before playing online.
 - **Supports non-Steam games** (Heroic, Lutris and others) through the folder button. You add the launch option in that launcher yourself.
+- **Updates itself.** On start it checks this repository's releases. When a newer one is out, a banner offers to update: the app downloads the release's `anr_setup.py`, checks it against the release's `SHA256SUMS.txt`, replaces itself and restarts. Run from a git checkout, it links to the release instead (use `git pull`). The updater arrived in 0.3.0, so from 0.2.0 or earlier, update once by running the installer again.
 
 ## Install
 
@@ -56,7 +57,7 @@ ANR only helps games that **already have a frame generation option** (DLSS-FG, F
 | App | `~/.local/bin/anr-setup` |
 | Downloaded ANR package, Steam category cache | `~/.cache/anr-setup/` |
 | Remembered launch options and added folders | `~/.config/anr-setup/` |
-| Steam config backups | `<Steam>/userdata/<id>/config/localconfig.vdf.anr-backup-*` |
+| Steam config backups (the first and the 5 latest) | `<Steam>/userdata/<id>/config/localconfig.vdf.anr-backup-*` |
 
 ## Development
 
