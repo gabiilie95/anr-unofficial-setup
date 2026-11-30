@@ -18,6 +18,7 @@ import threading
 import time
 import urllib.request
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import gi
@@ -35,9 +36,26 @@ STEAM_ROOTS = [Path.home() / ".local/share/Steam", Path.home() / ".steam/steam",
                Path.home() / ".var/app/com.valvesoftware.Steam/.local/share/Steam"]
 SKIP_APPS = re.compile(r"Steam Linux Runtime|Proton|Steamworks Common|Redistributables", re.I)
 SKIP_EXE = re.compile(r"redist|setup|install|unins|crash|report|launcher|helper|dotnet|directx|"
-                      r"vc_?redist|easyanticheat|battleye|eac|ue4prereq|uePrereq|social-club|cefprocess", re.I)
+                      r"vc_?redist|easyanticheat|battleye|(?<![a-z])eac(?![a-z])|ue4prereq|uePrereq|social-club|"
+                      r"cefprocess", re.I)
 ANTICHEAT = re.compile(r"^(EasyAntiCheat|BattlEye|EAAntiCheat|BEService.*|PunkBuster|nProtect|XignCode.*)$", re.I)
+ADDON_RECORDS = ("custom/Apex Neural Rendering FG/nr_fg_install.json", "custom/nrfg/nr_fg_install.json")
+KEEP_BACKUPS = 5
 UA = {"User-Agent": f"anr-unofficial-setup/{VERSION}"}
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def write_json(path, data, indent=None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(json.dumps(data, indent=indent))
+    os.replace(tmp, path)
 
 
 # ---------------------------------------------------------------- VDF (Valve KeyValues text) ---
@@ -126,7 +144,11 @@ def vdf_escape(s):
 
 
 # ------------------------------------------------------------------- launch-option merging ---
-WDO = re.compile(r'WINEDLLOVERRIDES=(?:"([^"]*)"|(\S*))')
+WDO = re.compile(r'''WINEDLLOVERRIDES=(?:"([^"]*)"|'([^']*)'|(\S*))''')
+
+
+def _wdo_parts(m):
+    return [p for p in next(g for g in m.groups() if g is not None).split(";") if p]
 
 
 def add_override(opts, dll):
@@ -134,8 +156,7 @@ def add_override(opts, dll):
     entry = f"{name}=n,b"
     m = WDO.search(opts)
     if m:
-        val = m.group(1) if m.group(1) is not None else m.group(2)
-        parts = [p for p in val.split(";") if p]
+        parts = _wdo_parts(m)
         if any(p.split("=")[0] == name for p in parts):
             return opts
         parts.append(entry)
@@ -148,14 +169,17 @@ def add_override(opts, dll):
 
 
 def remove_override(opts, dll):
-    name = dll.removesuffix(".dll")
+    """opts without dll's override, the rest left as it is."""
+    entry = f'{dll.removesuffix(".dll")}=n,b'
     m = WDO.search(opts)
-    if not m:
+    parts = _wdo_parts(m) if m else []
+    if entry not in parts:
         return opts
-    val = m.group(1) if m.group(1) is not None else m.group(2)
-    parts = [p for p in val.split(";") if p and p != f"{name}=n,b"]
-    repl = f'WINEDLLOVERRIDES="{";".join(parts)}"' if parts else ""
-    out = re.sub(r"\s+", " ", (opts[:m.start()] + repl + opts[m.end():])).strip()
+    parts = [p for p in parts if p != entry]
+    if parts:
+        return opts[:m.start()] + f'WINEDLLOVERRIDES="{";".join(parts)}"' + opts[m.end():]
+    before, after = opts[:m.start()].rstrip(), opts[m.end():].lstrip()
+    out = f"{before} {after}" if before and after else before + after
     return "" if out == "%command%" else out
 
 
@@ -186,12 +210,16 @@ def steam_libraries(root):
 
 def find_exe_dir(game_dir):
     """The folder of the game's main .exe: prefer UE *-Shipping.exe, else the largest .exe."""
-    best, best_key = None, None
+    best, best_key, root = None, None, len(str(game_dir))
     for dirpath, dirnames, files in os.walk(game_dir):
-        if dirpath[len(str(game_dir)):].count(os.sep) >= 5:
+        rel = dirpath[root:]
+        if SKIP_EXE.search(rel):
+            dirnames[:] = []
+            continue
+        if rel.count(os.sep) >= 5:
             dirnames[:] = []
         for f in files:
-            if not f.lower().endswith(".exe") or SKIP_EXE.search(f) or SKIP_EXE.search(dirpath[len(str(game_dir)):]):
+            if not f.lower().endswith(".exe") or SKIP_EXE.search(f):
                 continue
             p = Path(dirpath) / f
             try:
@@ -237,88 +265,114 @@ def steam_games():
 
 
 def localconfig_files():
+    """Every Steam user's localconfig.vdf, the one Steam wrote last (its most recent user) first."""
     root = steam_root()
-    return sorted(root.glob("userdata/*/config/localconfig.vdf")) if root else []
+    files = root.glob("userdata/*/config/localconfig.vdf") if root else []
+    return sorted(files, key=lambda f: f.stat().st_mtime, reverse=True)
+
+
+def _app_node(items, appid, create=False):
+    """The apps/<appid> block of a parsed localconfig.vdf, or None if it has none."""
+    node = items
+    for k in ("UserLocalConfigStore", "Software", "Valve", "Steam", "apps", appid):
+        kv = vdf_get(node, k, create)
+        if kv is None:
+            return None
+        if not isinstance(kv[1], list):
+            raise ValueError(f"unexpected structure at {k}")
+        node = kv[1]
+    return node
+
+
+def planned_launch_options(appid, fn):
+    """[(Steam user id, current options, fn(user id, current options))] for appid, most recent user first.
+    Unreadable localconfig.vdf files are left out."""
+    plan = []
+    for f in localconfig_files():
+        try:
+            node = _app_node(vdf_parse(f.read_text(encoding="utf-8")), appid)
+        except (OSError, ValueError):
+            continue
+        lo = vdf_get(node, "LaunchOptions") if node is not None else None
+        old = vdf_unescape(lo[1]) if lo else ""
+        plan.append((f.parent.parent.name, old, fn(f.parent.parent.name, old)))
+    return plan
 
 
 def edit_launch_options(appid, fn):
-    """Apply fn(old_opts) -> new_opts for appid in every Steam user's localconfig.vdf. Returns new opts."""
-    result = None
+    """Apply fn(Steam user id, old options) -> new options to appid in every Steam user's localconfig.vdf.
+    Nothing is written unless every file can be edited. Returns the most recent user's new options."""
+    edits, results = [], []
     for f in localconfig_files():
         text = f.read_text(encoding="utf-8")
-        items = vdf_parse(text)
-        if vdf_dump(items) != text:
-            raise RuntimeError(f"{f} uses VDF formatting this app can't round-trip safely; set launch options by hand")
-        node = items
-        for k in ("UserLocalConfigStore", "Software", "Valve", "Steam", "apps", appid):
-            kv = vdf_get(node, k, create=True)
-            if not isinstance(kv[1], list):
-                raise RuntimeError(f"unexpected structure at {k} in {f}")
-            node = kv[1]
+        try:
+            items = vdf_parse(text)
+            if vdf_dump(items) != text:
+                raise ValueError("uses VDF formatting this app can't round-trip safely")
+            node = _app_node(items, appid, create=True)
+        except ValueError as e:
+            raise RuntimeError(f"{f}: {e}; set the launch options by hand") from None
         lo = vdf_get(node, "LaunchOptions")
         old = vdf_unescape(lo[1]) if lo else ""
-        new = fn(old)
-        result = new
+        new = fn(f.parent.parent.name, old)
+        results.append(new)
         if new == old:
             continue
-        backup = f.with_name(f"localconfig.vdf.anr-backup-{time.strftime('%Y%m%d-%H%M%S')}")
-        shutil.copy2(f, backup)
         if lo and not new:
             node.remove(lo)
         elif lo:
             lo[1] = vdf_escape(new)
         else:
             node.append(["LaunchOptions", vdf_escape(new)])
-        tmp = f.with_suffix(".vdf.anr-tmp")
+        edits.append((f, items))
+    for f, items in reversed(edits):  # most recent user last, so its file stays the newest
+        backup = f.with_name(f"{f.name}.anr-backup-{time.strftime('%Y%m%d-%H%M%S')}")
+        if not backup.exists():
+            shutil.copy2(f, backup)
+        # keep the first backup, from before ANR Setup changed anything, and the latest few
+        for stale in sorted(f.parent.glob(f"{f.name}.anr-backup-*"))[1:-KEEP_BACKUPS]:
+            stale.unlink(missing_ok=True)
+        tmp = f.with_name(f"{f.name}.anr-tmp")
         tmp.write_text(vdf_dump(items), encoding="utf-8")
         os.replace(tmp, f)
-    return result
+    return results[0] if results else None
 
 
-def _saved():
-    try:
-        return json.loads((CONFIG / "launch-options.json").read_text())
-    except (OSError, ValueError):
-        return {}
+def saved_launch_options():
+    """{appid: {Steam user id: {"original": options before ANR, "set": options with ANR's override}}}."""
+    saved = read_json(CONFIG / "launch-options.json")
+    # 0.2.0 and earlier kept one record per game for all Steam users
+    return {appid: {"*": rec} if "set" in rec else rec for appid, rec in saved.items()}
+
+
+def restored_options(recs, user, old, proxy):
+    """old without ANR's override: exactly what the user had before, if old is still what ANR Setup set."""
+    rec = recs.get(user) or recs.get("*")
+    return rec["original"] if rec and old == rec["set"] else remove_override(old, proxy)
 
 
 def set_anr_launch_options(appid, proxy):
-    """Add the override, remembering the original options so removal restores them exactly."""
-    saved = _saved()
+    """Add the override to each Steam user's options, remembering them so removal restores them exactly.
+    An override the user already had is remembered as theirs and kept on removal."""
+    saved = saved_launch_options()
+    recs = saved.setdefault(appid, {})
 
-    def fn(old):
+    def fn(user, old):
         new = add_override(old, proxy)
-        if new != old and appid not in saved:
-            saved[appid] = {"original": old, "set": new}
+        if new != old or not (recs.get(user) or recs.get("*")):
+            recs[user] = {"original": old, "set": new}
         return new
     new = edit_launch_options(appid, fn)
-    CONFIG.mkdir(parents=True, exist_ok=True)
-    (CONFIG / "launch-options.json").write_text(json.dumps(saved, indent=1))
+    write_json(CONFIG / "launch-options.json", saved, indent=1)
     return new
 
 
 def clear_anr_launch_options(appid, proxy):
-    saved = _saved()
-    rec = saved.pop(appid, None)
-    new = edit_launch_options(appid, lambda old: rec["original"] if rec and old == rec["set"]
-                              else remove_override(old, proxy))
-    (CONFIG / "launch-options.json").write_text(json.dumps(saved, indent=1))
+    saved = saved_launch_options()
+    recs = saved.pop(appid, {})
+    new = edit_launch_options(appid, lambda user, old: restored_options(recs, user, old, proxy))
+    write_json(CONFIG / "launch-options.json", saved, indent=1)
     return new
-
-
-def current_launch_options(appid):
-    for f in localconfig_files():
-        try:
-            items = vdf_parse(f.read_text(encoding="utf-8"))
-            node = items
-            for k in ("UserLocalConfigStore", "Software", "Valve", "Steam", "apps", appid):
-                node = vdf_get(node, k)[1]
-            lo = vdf_get(node, "LaunchOptions")
-            if lo:
-                return vdf_unescape(lo[1])
-        except Exception:
-            continue
-    return ""
 
 
 # ------------------------------------------------------------- multiplayer detection ---
@@ -326,34 +380,44 @@ def current_launch_options(appid):
 MULTIPLAYER_CATEGORIES = {1: "Multi-player", 9: "Co-op", 20: "MMO", 27: "Cross-Platform Multiplayer",
                           36: "Online PvP", 38: "Online Co-op", 47: "LAN PvP", 48: "LAN Co-op", 49: "PvP"}
 APPINFO_TTL = 30 * 24 * 3600
+_appinfo_lock = threading.Lock()
 
 
-def multiplayer_modes(appid, fetch=True):
-    """Multiplayer category names for a Steam app ([] for single-player only), or None if unknown."""
-    f = CACHE / "appinfo.json"
+def store_categories(appid):
+    """The Steam store's category ids for an app, or None if the store can't say."""
+    url = f"https://store.steampowered.com/api/appdetails?appids={appid}&filters=categories"
     try:
-        cache = json.loads(f.read_text())
+        with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=15) as r:
+            d = json.load(r)
     except (OSError, ValueError):
-        cache = {}
-    hit = cache.get(str(appid))
-    if hit and time.time() - hit["t"] < APPINFO_TTL:
-        cats = hit["cats"]
-    elif not fetch:
         return None
-    else:
-        url = f"https://store.steampowered.com/api/appdetails?appids={appid}&filters=categories"
-        try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=15) as r:
-                d = json.load(r).get(str(appid), {})
-        except (OSError, ValueError):
-            return None
-        if not d.get("success"):
-            return None
-        cats = [c["id"] for c in d.get("data", {}).get("categories", [])]
-        cache[str(appid)] = {"cats": cats, "t": time.time()}
-        CACHE.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps(cache))
-    return [MULTIPLAYER_CATEGORIES[c] for c in cats if c in MULTIPLAYER_CATEGORIES]
+    d = d.get(str(appid)) if isinstance(d, dict) else None
+    if not isinstance(d, dict) or not d.get("success"):
+        return None
+    return [c["id"] for c in (d.get("data") or {}).get("categories", [])]
+
+
+def multiplayer_modes(appids, fetch=True):
+    """{appid: its multiplayer category names ([] if single-player only), or None if unknown}."""
+    f = CACHE / "appinfo.json"
+    cache, now = read_json(f), time.time()
+    cats = {}
+    for a in appids:
+        hit = cache.get(str(a))
+        if hit and now - hit["t"] < APPINFO_TTL:
+            cats[a] = hit["cats"]
+    todo = list(dict.fromkeys(a for a in appids if a not in cats)) if fetch else []
+    if todo:
+        with ThreadPoolExecutor(4) as pool:
+            fetched = {a: c for a, c in zip(todo, pool.map(store_categories, todo)) if c is not None}
+        if fetched:
+            with _appinfo_lock:
+                cache = read_json(f)
+                cache.update({str(a): {"cats": c, "t": now} for a, c in fetched.items()})
+                write_json(f, cache)
+            cats.update(fetched)
+    return {a: [MULTIPLAYER_CATEGORIES[c] for c in cats[a] if c in MULTIPLAYER_CATEGORIES] if a in cats else None
+            for a in appids}
 
 
 # ---------------------------------------------------------------------- ANR packages ---
@@ -415,7 +479,8 @@ def game_state(exe_dir):
     if rec.exists():
         m = re.search(r'"proxy":\s*"([^"]+)"', rec.read_text(errors="replace"))
         return "full", (m.group(1) if m else "dxgi.dll")
-    for p in exe_dir.glob("**/custom/Apex Neural Rendering FG/nr_fg_install.json"):
+    # where Apex's add-on uninstall.sh looks for it: up to 4 levels below the folder
+    if any((exe_dir / r).exists() or any(exe_dir.glob(f"*/{r}")) for r in ADDON_RECORDS):
         return "addon", None
     if (exe_dir / "OptiScaler.ini").exists():
         return "own-optiscaler", None
@@ -436,16 +501,20 @@ def run_script(script, folder, log):
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="ANR Setup", default_width=760, default_height=720)
-        self.pkg = CACHE / cached_tag() if cached_tag() else None
+        tag = cached_tag()
+        self.pkg = CACHE / tag if tag else None
         self.latest = None
         self.busy = False
-        self.extra = self.load_extra()
+        self.extra = [Path(p) for p in read_json(CONFIG / "folders.json")]
         self.mp = {}  # appid -> multiplayer modes list, or None if unknown
+        self.mp_tried = set()
+        self.scans = {}  # game folder -> (folder of its .exe or None, has anti-cheat)
+        self.scanning = False
 
         view = Adw.ToolbarView()
         header = Adw.HeaderBar(title_widget=Adw.WindowTitle(title="ANR Setup", subtitle="Unofficial"))
         refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Rescan games")
-        refresh.connect("clicked", lambda *_: self.refresh())
+        refresh.connect("clicked", lambda *_: self.refresh(rescan=True))
         add = Gtk.Button(icon_name="folder-new-symbolic", tooltip_text="Add a game folder (non-Steam)")
         add.connect("clicked", self.on_add_folder)
         header.pack_start(refresh)
@@ -482,9 +551,9 @@ class Window(Adw.ApplicationWindow):
         self.page.add(self.pkg_group)
 
         self.games_group = None
-        self.refresh()
         self.update_pkg_row()
-        self.bg(self.check_latest)
+        self.refresh()
+        threading.Thread(target=self.check_latest, daemon=True).start()
 
     # -- helpers
     def log(self, msg):
@@ -517,15 +586,12 @@ class Window(Adw.ApplicationWindow):
         if self.games_group:
             self.games_group.set_sensitive(not busy)
 
-    def load_extra(self):
-        try:
-            return [Path(p) for p in json.loads((CONFIG / "folders.json").read_text())]
-        except (OSError, ValueError):
-            return []
-
     def save_extra(self):
-        CONFIG.mkdir(parents=True, exist_ok=True)
-        (CONFIG / "folders.json").write_text(json.dumps([str(p) for p in self.extra]))
+        write_json(CONFIG / "folders.json", [str(p) for p in self.extra])
+
+    def copy_text(self, text, msg):
+        Gdk.Display.get_default().get_clipboard().set(text)
+        self.toast(msg)
 
     # -- package
     def check_latest(self):
@@ -552,8 +618,6 @@ class Window(Adw.ApplicationWindow):
             self.pkg_row.set_subtitle(f"Latest: {latest}" if latest else "Checking GitHub…")
             self.pkg_btn.set_label("Download")
             self.pkg_btn.set_visible(bool(latest))
-        if self.games_group:
-            self.refresh()
         return False
 
     def on_download(self, *_):
@@ -563,42 +627,69 @@ class Window(Adw.ApplicationWindow):
             self.pkg = download_release(tag, assets, self.log)
             self.log(f"ANR FG {tag} ready in {self.pkg}")
             self.toast(f"ANR FG {tag} downloaded")
-        self.bg(work, done=self.update_pkg_row)
+        self.bg(work, done=self.downloaded)
+
+    def downloaded(self):
+        self.update_pkg_row()
+        self.refresh()
 
     # -- games
-    def refresh(self):
+    def refresh(self, rescan=False):
+        if rescan:
+            self.scans.clear()
+            self.mp_tried.clear()
         if self.games_group:
             self.page.remove(self.games_group)
         self.games_group = Adw.PreferencesGroup(
             title="Games", description="Only games with a frame generation option (DLSS-FG, FSR-FG, XeFG) benefit.")
         self.page.add(self.games_group)
         games = steam_games() + [{"appid": None, "name": p.name, "dir": p} for p in self.extra if p.is_dir()]
-        if not games:
+        todo = [g for g in games if g["dir"] not in self.scans]
+        if todo:
+            self.games_group.add(Adw.ActionRow(title="Scanning game folders…"))
+            if not self.scanning:
+                self.scanning = True
+                threading.Thread(target=self.scan_games, args=(todo,), daemon=True).start()
+        elif not games:
             self.games_group.add(Adw.ActionRow(title="No Steam games found", subtitle="Add a folder with the + button"))
+        new = [g["appid"] for g in games if g["appid"] and g["appid"] not in self.mp]
+        if new:
+            self.mp.update(multiplayer_modes(new, fetch=False))
         for g in games:
-            if g["appid"] and g["appid"] not in self.mp:
-                self.mp[g["appid"]] = multiplayer_modes(g["appid"], fetch=False)
-            self.games_group.add(self.game_row(g))
+            if g["dir"] in self.scans:
+                self.games_group.add(self.game_row(g))
         self.games_group.set_sensitive(not self.busy)
         missing = [g["appid"] for g in games if g["appid"] and self.mp.get(g["appid"]) is None
-                   and g["appid"] not in getattr(self, "mp_tried", set())]
+                   and g["appid"] not in self.mp_tried]
         if missing:
-            self.mp_tried = getattr(self, "mp_tried", set()) | set(missing)
+            self.mp_tried.update(missing)
             threading.Thread(target=self.fetch_multiplayer, args=(missing,), daemon=True).start()
 
+    def scan_games(self, games):
+        found = {}
+        for g in games:
+            exe_dir = g["dir"] if g["appid"] is None else find_exe_dir(g["dir"])
+            found[g["dir"]] = (exe_dir, exe_dir is not None and has_anticheat(g["dir"]))
+        GLib.idle_add(self.scanned, found)
+
+    def scanned(self, found):
+        self.scans.update(found)
+        self.scanning = False
+        self.refresh()
+
     def fetch_multiplayer(self, appids):
-        found = {a: multiplayer_modes(a) for a in appids}
+        GLib.idle_add(self.got_multiplayer, multiplayer_modes(appids))
 
-        def apply():
-            self.mp.update(found)
-            if any(v is not None for v in found.values()) and not self.busy:
-                self.refresh()
-        GLib.idle_add(apply)
+    def got_multiplayer(self, found):
+        self.mp.update(found)
+        if any(v is not None for v in found.values()):
+            self.refresh()
 
-    def risks(self, g, ac=None):
+    def risks(self, g):
         """Reasons installing ANR in this game could get the player banned."""
         out = []
-        if ac if ac is not None else has_anticheat(g["dir"]):
+        scan = self.scans.get(g["dir"])
+        if scan[1] if scan else has_anticheat(g["dir"]):
             out.append("It ships anti-cheat software.")
         mp = self.mp.get(g["appid"]) if g["appid"] else None
         if mp:
@@ -609,14 +700,13 @@ class Window(Adw.ApplicationWindow):
         return out
 
     def game_row(self, g):
-        exe_dir = g["dir"] if g["appid"] is None else find_exe_dir(g["dir"])
+        exe_dir, ac = self.scans[g["dir"]]
         row = Adw.ActionRow(title=GLib.markup_escape_text(g["name"]))
         if exe_dir is None:
             row.set_subtitle("Native Linux game (no Windows .exe): ANR needs Proton")
             row.set_sensitive(False)
             return row
         state, proxy = game_state(exe_dir)
-        ac = has_anticheat(g["dir"])
         rel = exe_dir.relative_to(g["dir"]) if exe_dir != g["dir"] else Path(".")
         status = {"full": f"Installed (OptiScaler as {proxy})", "addon": "Installed (add-on to your OptiScaler)",
                   "own-optiscaler": "Has its own OptiScaler: will add ANR as an add-on",
@@ -635,8 +725,8 @@ class Window(Adw.ApplicationWindow):
         if state in ("full", "addon"):
             if g["appid"] and state == "full":
                 copy = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER, css_classes=["flat"],
-                                  tooltip_text="Copy the launch option")
-                copy.connect("clicked", lambda *_: self.copy_line(proxy))
+                                  tooltip_text="Copy the launch options")
+                copy.connect("clicked", lambda *_: self.copy_launch_line(proxy, g["appid"]))
                 row.add_suffix(copy)
             upd = Gtk.Button(label="Update", valign=Gtk.Align.CENTER, sensitive=self.pkg is not None)
             upd.connect("clicked", lambda *_: self.install(g, exe_dir, confirmed=True))
@@ -657,10 +747,10 @@ class Window(Adw.ApplicationWindow):
             row.add_suffix(forget)
         return row
 
-    def copy_line(self, proxy):
-        line = f'WINEDLLOVERRIDES="{proxy.removesuffix(".dll")}=n,b" %command%'
-        Gdk.Display.get_default().get_clipboard().set(line)
-        self.toast("Launch option copied")
+    def copy_launch_line(self, proxy, appid=None):
+        """Copy the launch options with ANR's override: the Steam game's current ones plus the override."""
+        plan = planned_launch_options(appid, lambda _user, old: add_override(old, proxy)) if appid else []
+        self.copy_text(plan[0][2] if plan else add_override("", proxy), "Launch options copied")
 
     def on_add_folder(self, *_):
         dlg = Gtk.FileDialog(title="Select the folder that contains the game's .exe")
@@ -689,21 +779,23 @@ class Window(Adw.ApplicationWindow):
         d.connect("response", lambda _d, r: then() if r == "ok" else None)
         d.present(self)
 
-    def with_steam_closed(self, title, then_launch, fallback_proxy=None):
-        """Run then_launch() (edits localconfig) once Steam is closed, asking to close it if needed."""
+    def with_steam_closed(self, title, then_launch, manual):
+        """Run then_launch() (edits localconfig) once Steam is closed, asking to close it if needed;
+        manual() if the user would rather change the launch options in Steam."""
         if not steam_running():
-            self.bg(then_launch, done=self.refresh)
+            self.bg(then_launch)
             return
         d = Adw.AlertDialog(heading="Steam is running",
                             body=f"{title}\n\nSteam overwrites its settings when it exits, so ANR Setup needs to close "
                                  "Steam to edit the launch options. Or do it yourself: right-click the game in Steam → "
                                  "Properties → Launch Options.")
         d.add_response("skip", "I'll do it myself")
-        d.add_response("close", "Close Steam & apply")
-        d.set_response_appearance("close", Adw.ResponseAppearance.SUGGESTED)
+        d.add_response("apply", "Close Steam & apply")
+        d.set_response_appearance("apply", Adw.ResponseAppearance.SUGGESTED)
+        d.set_close_response("skip")
 
         def resp(_d, r):
-            if r == "close":
+            if r == "apply":
                 def work():
                     self.log("Closing Steam…")
                     subprocess.Popen(["steam", "-shutdown"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -716,13 +808,30 @@ class Window(Adw.ApplicationWindow):
                     time.sleep(1)
                     then_launch()
                     self.log("Done. You can start Steam again.")
-                self.bg(work, done=self.refresh)
-            elif fallback_proxy:
-                self.copy_line(fallback_proxy)
-                self.log(f'Set the launch options yourself: WINEDLLOVERRIDES="'
-                         f'{fallback_proxy.removesuffix(".dll")}=n,b" %command%  (copied to the clipboard)')
+                self.bg(work)
+            else:
+                manual()
         d.connect("response", resp)
         d.present(self)
+
+    def offer_launch_options(self, g, plan, apply, title):
+        """Write the planned launch options with apply(), or show the most recent Steam user's new options to
+        enter by hand. Returns False if no Steam user's launch options would change."""
+        if all(old == new for _, old, new in plan):
+            return False
+
+        def manual():
+            new = plan[0][2]
+            if new:
+                self.copy_text(new, "Launch options copied")
+                self.log(f"Set {g['name']}'s Steam Launch Options to: {new}  (copied to the clipboard)")
+            else:
+                self.log(f"Clear {g['name']}'s Steam Launch Options.")
+        if self.auto_launch.get_active():
+            self.with_steam_closed(title, apply, manual)
+        else:
+            manual()
+        return True
 
     def double_confirm(self, g, risks, then):
         """Two dialogs: a warning, then an explicit 'I understand' tick box before Install is enabled."""
@@ -773,7 +882,11 @@ class Window(Adw.ApplicationWindow):
         def work():
             self.log(f"Installing ANR FG {self.pkg.name} ({kind}) into {exe_dir}")
             run_script(script, exe_dir, self.log)
-            result["proxy"] = game_state(exe_dir)[1]
+            proxy = result["proxy"] = game_state(exe_dir)[1]
+            if kind == "full" and proxy and g["appid"]:
+                plan = result["plan"] = planned_launch_options(g["appid"], lambda _u, old: add_override(old, proxy))
+                if all(old == new for _, old, new in plan):
+                    set_anr_launch_options(g["appid"], proxy)  # writes nothing to Steam: only remembers the options
 
         def after():
             self.refresh()
@@ -783,22 +896,17 @@ class Window(Adw.ApplicationWindow):
                     self.toast(f"ANR added to {g['name']}'s OptiScaler")
                 return
             if not g["appid"]:
-                self.copy_line(proxy)
+                self.copy_launch_line(proxy)
                 self.log("Non-Steam game: add WINEDLLOVERRIDES to its launcher's environment (copied).")
-                return
-            if not self.auto_launch.get_active():
-                self.copy_line(proxy)
-                self.log("Paste the copied line into the game's Steam Launch Options.")
                 return
 
             def apply():
                 new = set_anr_launch_options(g["appid"], proxy)
                 self.log(f"Steam launch options for {g['name']}: {new}")
                 self.toast(f"ANR installed in {g['name']}. In-game, turn on frame generation (NVIDIA option).")
-            if f'{proxy.removesuffix(".dll")}=n,b' in current_launch_options(g["appid"]):
+            if not self.offer_launch_options(g, result.get("plan", []), apply,
+                                             f"ANR FG is installed in {g['name']}."):
                 self.toast(f"ANR installed in {g['name']}")
-                return
-            self.with_steam_closed(f"ANR FG is installed in {g['name']}.", apply, fallback_proxy=proxy)
         self.bg(work, done=after)
 
     def uninstall(self, g, exe_dir, state, proxy):
@@ -808,24 +916,31 @@ class Window(Adw.ApplicationWindow):
                 self.toast("Download the ANR package first (it holds the uninstaller)")
                 return
 
+            result = {}
+
             def work():
                 self.log(f"Removing ANR FG from {exe_dir}")
                 run_script(script, exe_dir, self.log)
+                result["removed"] = True
+                if state == "full" and g["appid"]:
+                    recs = saved_launch_options().get(g["appid"], {})
+                    plan = result["plan"] = planned_launch_options(
+                        g["appid"], lambda user, old: restored_options(recs, user, old, proxy))
+                    if all(old == new for _, old, new in plan):
+                        clear_anr_launch_options(g["appid"], proxy)  # writes nothing to Steam: only forgets them
 
             def after():
                 self.refresh()
-                if state != "full" or not g["appid"]:
-                    self.toast(f"ANR removed from {g['name']}")
-                    return
-                if not self.auto_launch.get_active():
-                    self.log("Remove WINEDLLOVERRIDES from the game's Steam Launch Options.")
+                if not result.get("removed"):
                     return
 
                 def apply():
                     new = clear_anr_launch_options(g["appid"], proxy)
                     self.log(f"Steam launch options for {g['name']}: {new or '(empty)'}")
                     self.toast(f"ANR removed from {g['name']}")
-                self.with_steam_closed(f"ANR FG was removed from {g['name']}.", apply)
+                if not self.offer_launch_options(g, result.get("plan", []), apply,
+                                                 f"ANR FG was removed from {g['name']}."):
+                    self.toast(f"ANR removed from {g['name']}")
             self.bg(work, done=after)
         self.confirm(f"Remove ANR from {g['name']}?",
                      "The game's original files are restored from the backup made at install.", "Remove", go,

@@ -59,13 +59,26 @@ class Overrides(unittest.TestCase):
         ("WINEDLLOVERRIDES=d3d11=n %command%", 'WINEDLLOVERRIDES="d3d11=n;dxgi=n,b" %command%'),
     ]
 
+    REMOVED = ["", "FOO=1 %command%", "%command% -novid", 'WINEDLLOVERRIDES="d3d11=n" %command%',
+               'WINEDLLOVERRIDES="d3d11=n" %command%']
+
     def test_add_remove(self):
-        for old, want in self.CASES:
+        for (old, want), removed in zip(self.CASES, self.REMOVED):
             with self.subTest(old=old):
                 new = a.add_override(old, "dxgi.dll")
                 self.assertEqual(new, want)
                 self.assertEqual(a.add_override(new, "dxgi.dll"), new)  # idempotent
-                self.assertNotIn("dxgi=n,b", a.remove_override(new, "dxgi.dll"))
+                self.assertEqual(a.remove_override(new, "dxgi.dll"), removed)
+
+    def test_single_quotes(self):
+        new = a.add_override("WINEDLLOVERRIDES='d3d11=n' %command%", "dxgi.dll")
+        self.assertEqual(new, 'WINEDLLOVERRIDES="d3d11=n;dxgi=n,b" %command%')
+
+    def test_remove_leaves_the_rest_alone(self):
+        self.assertEqual(a.remove_override('A="x  y" WINEDLLOVERRIDES="dxgi=n,b" %command%  -z', "dxgi.dll"),
+                         'A="x  y" %command%  -z')
+        for opts in ("WINEDLLOVERRIDES=d3d11=n  %command%", "-a  -b", 'WINEDLLOVERRIDES="dxgi=b" %command%'):
+            self.assertEqual(a.remove_override(opts, "dxgi.dll"), opts)
 
     def test_winmm(self):
         self.assertEqual(a.add_override("", "winmm.dll"), 'WINEDLLOVERRIDES="winmm=n,b" %command%')
@@ -74,11 +87,20 @@ class Overrides(unittest.TestCase):
 class LaunchOptions(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
-        self.f = self.tmp / "localconfig.vdf"
-        self.f.write_text(VDF)
+        self.f = self.user_config("111", VDF)
+        self.files = [self.f]
         self._lc, self._cfg = a.localconfig_files, a.CONFIG
-        a.localconfig_files = lambda: [self.f]
+        a.localconfig_files = lambda: self.files
         a.CONFIG = self.tmp / "cfg"
+
+    def user_config(self, user, text):
+        f = self.tmp / "userdata" / user / "config/localconfig.vdf"
+        f.parent.mkdir(parents=True)
+        f.write_text(text)
+        return f
+
+    def options(self, f, appid="100"):
+        return a.planned_launch_options(appid, lambda u, o: o)[self.files.index(f)][1]
 
     def tearDown(self):
         a.localconfig_files, a.CONFIG = self._lc, self._cfg
@@ -93,8 +115,59 @@ class LaunchOptions(unittest.TestCase):
         text = self.f.read_text()
         self.assertEqual(a.vdf_dump(a.vdf_parse(text)), text)
         self.assertNotIn("dxgi", text)
-        self.assertEqual(a.current_launch_options("100"), 'PROTON_ENABLE_NVAPI=1 %command% -x "q"')
-        self.assertTrue(list(self.tmp.glob("localconfig.vdf.anr-backup-*")))
+        self.assertEqual(self.options(self.f), 'PROTON_ENABLE_NVAPI=1 %command% -x "q"')
+        self.assertTrue(list(self.f.parent.glob("localconfig.vdf.anr-backup-*")))
+
+    def test_each_steam_user_gets_their_own_options_back(self):
+        other = self.user_config("222", VDF.replace("PROTON_ENABLE_NVAPI=1 %command% -x", "-novid  -y"))
+        self.files.append(other)
+        a.set_anr_launch_options("100", "dxgi.dll")
+        self.assertEqual(self.options(other), 'WINEDLLOVERRIDES="dxgi=n,b" %command% -novid  -y "q"')
+        a.clear_anr_launch_options("100", "dxgi.dll")
+        self.assertEqual(self.f.read_text(), VDF)
+        self.assertEqual(self.options(other), '-novid  -y "q"')
+
+    def test_record_from_0_2_0(self):
+        novid = VDF.replace('PROTON_ENABLE_NVAPI=1 %command% -x \\"q\\"', "-novid")
+        self.f.write_text(novid)
+        a.set_anr_launch_options("100", "dxgi.dll")
+        a.write_json(a.CONFIG / "launch-options.json", {"100": a.saved_launch_options()["100"]["111"]})
+        a.clear_anr_launch_options("100", "dxgi.dll")
+        self.assertEqual(self.f.read_text(), novid)  # not "%command% -novid", which removing the override gives
+
+    def test_options_changed_since_last_install(self):
+        a.set_anr_launch_options("100", "dxgi.dll")
+        a.clear_anr_launch_options("100", "dxgi.dll")
+        a.set_anr_launch_options("100", "dxgi.dll")
+        self.f.write_text(VDF.replace('PROTON_ENABLE_NVAPI=1 %command% -x \\"q\\"', "-novid"))
+        a.set_anr_launch_options("100", "dxgi.dll")
+        a.clear_anr_launch_options("100", "dxgi.dll")
+        self.assertEqual(self.options(self.f), "-novid")
+
+    def test_override_the_user_already_had_is_kept(self):
+        own = VDF.replace("PROTON_ENABLE_NVAPI=1", 'WINEDLLOVERRIDES=\\"dxgi=n,b\\"')
+        self.f.write_text(own)
+        a.set_anr_launch_options("100", "dxgi.dll")
+        a.clear_anr_launch_options("100", "dxgi.dll")
+        self.assertEqual(self.f.read_text(), own)
+
+    def test_clear_with_nothing_saved(self):
+        a.clear_anr_launch_options("100", "dxgi.dll")
+        self.assertEqual(self.f.read_text(), VDF)
+
+    def test_nothing_written_if_any_file_is_unreadable(self):
+        self.files.append(self.user_config("222", '"UserLocalConfigStore" { // x\n}'))
+        with self.assertRaises(RuntimeError):
+            a.set_anr_launch_options("100", "dxgi.dll")
+        self.assertEqual(self.f.read_text(), VDF)
+
+    def test_old_backups_pruned(self):
+        for i in range(8):
+            (self.f.parent / f"localconfig.vdf.anr-backup-2020010{i}-000000").write_text("old")
+        a.set_anr_launch_options("100", "dxgi.dll")
+        kept = sorted(p.name[-15:] for p in self.f.parent.glob("localconfig.vdf.anr-backup-*"))
+        self.assertEqual(len(kept), 1 + a.KEEP_BACKUPS)
+        self.assertEqual(kept[0], "20200100-000000")
 
 
 class Games(unittest.TestCase):
@@ -115,6 +188,11 @@ class Games(unittest.TestCase):
         self.touch("_CommonRedist/vcredist_x64.exe", 999)
         self.assertEqual(a.find_exe_dir(self.g), self.g / "Game/Binaries/Win64")
 
+    def test_eac_only_as_a_word(self):
+        self.touch("HaloReach/Binaries/Win64/Reach.exe", 5)
+        self.touch("EAC/eac_launcher.exe", 999)
+        self.assertEqual(a.find_exe_dir(self.g), self.g / "HaloReach/Binaries/Win64")
+
     def test_no_exe_is_native(self):
         self.touch("game.x86_64")
         self.assertIsNone(a.find_exe_dir(self.g))
@@ -133,6 +211,15 @@ class Games(unittest.TestCase):
         (self.g / "OptiScaler/nr_fg_install.json").write_text('{"originals": {}, "proxy": "winmm.dll"}')
         self.assertEqual(a.game_state(self.g), ("full", "winmm.dll"))
 
+    def test_addon_where_apex_uninstaller_looks(self):
+        for rel, found in (("custom/nrfg", True), ("plugins/custom/Apex Neural Rendering FG", True),
+                           ("a/b/custom/Apex Neural Rendering FG", False)):
+            with self.subTest(rel=rel):
+                g = self.g / rel.replace("/", "_")
+                (g / rel).mkdir(parents=True)
+                (g / rel / "nr_fg_install.json").write_text("{}")
+                self.assertEqual(a.game_state(g)[0] == "addon", found)
+
 
 class Multiplayer(unittest.TestCase):
     def setUp(self):
@@ -146,7 +233,7 @@ class Multiplayer(unittest.TestCase):
             appid = req.full_url.split("appids=")[1].split("&")[0]
             cats = {"1": [2, 1, 38], "2": [2, 22]}.get(appid)
             body = {appid: {"success": True, "data": {"categories": [{"id": c} for c in cats]}}} if cats \
-                else {appid: {"success": False}}
+                else None if appid == "4" else {appid: {"success": False}}
             return io.BytesIO(json.dumps(body).encode())
         a.urllib.request.urlopen = fake_open
 
@@ -155,13 +242,13 @@ class Multiplayer(unittest.TestCase):
         shutil.rmtree(self.tmp)
 
     def test_modes_and_cache(self):
-        self.assertIsNone(a.multiplayer_modes("1", fetch=False))
-        self.assertEqual(a.multiplayer_modes("1"), ["Multi-player", "Online Co-op"])
-        self.assertEqual(a.multiplayer_modes("2"), [])
-        self.assertIsNone(a.multiplayer_modes("3"))  # store doesn't know it -> unknown
+        self.assertEqual(a.multiplayer_modes(["1"], fetch=False), {"1": None})
+        # 3: the store doesn't know it, 4: the store answers null -> unknown
+        self.assertEqual(a.multiplayer_modes(["1", "2", "3", "4"]),
+                         {"1": ["Multi-player", "Online Co-op"], "2": [], "3": None, "4": None})
         calls = self.calls
-        self.assertEqual(a.multiplayer_modes("1", fetch=False), ["Multi-player", "Online Co-op"])
-        self.assertEqual(a.multiplayer_modes("1"), ["Multi-player", "Online Co-op"])
+        self.assertEqual(a.multiplayer_modes(["1", "2"], fetch=False), {"1": ["Multi-player", "Online Co-op"], "2": []})
+        self.assertEqual(a.multiplayer_modes(["1"]), {"1": ["Multi-player", "Online Co-op"]})
         self.assertEqual(self.calls, calls)  # served from cache
 
 
